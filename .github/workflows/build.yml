@@ -1,0 +1,50 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the Android project
+        id: project
+        run: |
+          if [ -f PixelMonsters.zip ]; then unzip -o -q PixelMonsters.zip; fi
+          FILE=$(grep -rl "PixelMonsters" --include=settings.gradle . | awk '{ print length($0), $0 }' | sort -n | head -1 | cut -d' ' -f2-)
+          if [ -z "$FILE" ]; then
+            echo "::error::Project not found. Upload PixelMonsters.zip to the repository root."
+            ls -R . | head -80
+            exit 1
+          fi
+          DIR=$(dirname "$FILE")
+          if [ -f appkey.txt ]; then
+            if [ ! appkey.txt -ef "$DIR/../appkey.txt" ]; then cp -f appkey.txt "$DIR/../appkey.txt"; fi
+          else
+            echo "::warning::appkey.txt is missing, so ads will not load."
+          fi
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Project folder: $DIR"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PixelMonsters-APK
+          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          

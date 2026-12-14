@@ -1,0 +1,98 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the Android project
+        id: project
+        run: |
+          echo "Files in repository:"; ls -la
+          # Any zip name works, e.g. "PixelMonsters (1).zip". The newest versionCode wins.
+          BEST=-1; DIR=""; N=0
+          while IFS= read -r -d '' Z; do
+            N=$((N+1)); mkdir -p "_unzipped/$N"
+            unzip -o -q "$Z" -d "_unzipped/$N" || echo "::warning::Could not open $Z"
+          done < <(find . -path ./_unzipped -prune -o -type f -iname '*.zip' -print0)
+          while IFS= read -r -d '' F; do
+            D=$(dirname "$F")
+            grep -q "com.pixelmonsters.game" "$D/app/build.gradle" 2>/dev/null || continue
+            V=$(sed -n 's/^ *versionCode *\([0-9][0-9]*\).*/\1/p' "$D/app/build.gradle" | head -1)
+            if [ "${V:-0}" -gt "$BEST" ]; then BEST=${V:-0}; DIR=$D; fi
+          done < <(find . -type f -name settings.gradle -print0)
+          if [ -z "$DIR" ]; then
+            echo "::error::Project not found. Upload PixelMonsters.zip to this repository, on this branch."
+            exit 1
+          fi
+          if [ -f appkey.txt ]; then
+            if [ ! appkey.txt -ef "$DIR/../appkey.txt" ]; then cp -f appkey.txt "$DIR/../appkey.txt"; fi
+          else
+            echo "::warning::appkey.txt is missing, so ads will not load."
+          fi
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Project folder: $DIR (versionCode $BEST)"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Version, repo name and signing key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_B64 }}
+          PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          G="${{ steps.project.outputs.dir }}/app/build.gradle"
+          CODE=$(sed -n 's/^ *versionCode *\([0-9][0-9]*\).*/\1/p' "$G" | head -1)
+          NAME=$(sed -n "s/^ *versionName *'\([^']*\)'.*/\1/p" "$G" | head -1)
+          NOTES="Pixel Monsters update"
+          if [ -f version.json ] && [ "$(jq -r .versionCode version.json)" -ge "$CODE" ]; then
+            CODE=$(jq -r .versionCode version.json); NAME=$(jq -r .versionName version.json); NOTES=$(jq -r .notes version.json | head -1)
+          fi
+          echo "VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$NAME" >> "$GITHUB_ENV"
+          echo "NOTES=$NOTES" >> "$GITHUB_ENV"
+          echo "window.APP={repo:'$GITHUB_REPOSITORY',code:$CODE};" > "${{ steps.project.outputs.dir }}/app/src/main/assets/update.js"
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/app.p12"
+            echo "KS_FILE=$RUNNER_TEMP/app.p12" >> "$GITHUB_ENV"
+            echo "KS_PASS=$PASS" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No signing secret, so updates cannot install over the old app."
+          fi
+
+      - name: Build debug APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PixelMonsters-APK
+          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk" PixelMonsters.apk
+          TAG="v$VERSION_CODE"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" PixelMonsters.apk --clobber
+          else
+            gh release create "$TAG" PixelMonsters.apk --title "Pixel Monsters $VERSION_NAME: $NOTES" --notes "$NOTES"
+          fi
